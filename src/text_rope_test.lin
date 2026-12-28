@@ -1,0 +1,272 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun UnwrapOk[T](t: ^testing.Test, res: T ! TextRopeError) -> T {
+	match res {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("unexpected error: " + e.message)
+			panic e.message
+		}
+	}
+}
+
+fun IsErrKind[T](res: T ! TextRopeError, expected: TextRopeErrorKind) -> Bool {
+	match res {
+		.Ok(_) => false
+		.Err(e) => e.kind == expected
+	}
+}
+
+fun MakeMultiLineDoc(lines: I64) -> String {
+	let sb = StringBuilder.WithCapacity(lines * 24)
+	var i: I64 = 0
+	for i < lines {
+		sb.Append("line-")
+		sb.AppendI64(i)
+		sb.Append(": hello world\n")
+		i += 1
+	}
+	sb.Build()
+}
+
+@Test
+fun TestEmptySingleByteUtf8AndCrlf(t: ^testing.Test) {
+	let empty = TextRope.New()
+	t.Assert(empty.IsEmpty())
+	t.Equal(empty.ByteLen(), 0)
+	t.Equal(empty.LineCount(), 1)
+	t.Equal(UnwrapOk(t, empty.LineText(0)), "")
+	t.Equal(UnwrapOk(t, empty.LineToByte(0)), 0)
+	t.Equal(UnwrapOk(t, empty.ByteToLineCol(0)), LineCol{ line: 0; col: 0 })
+	t.Equal(empty.ToString(), "")
+	t.Equal(empty.ContentHash64(), Fnv1aString(""))
+
+	// Single byte.
+	let one = UnwrapOk(t, TextRope.FromString("x"))
+	t.Equal(one.ByteLen(), 1)
+	t.Equal(one.LineCount(), 1)
+	t.Equal(UnwrapOk(t, one.LineText(0)), "x")
+
+	// Multi-byte UTF-8 CJK (3B) + Emoji (4B) boundary snapping.
+	var u = UnwrapOk(t, TextRope.FromString("a中🚀b"))
+	// Byte layout: 'a'[0], '中'[1..4], '🚀'[4..8], 'b'[8..9]
+	t.Equal(u.ByteLen(), 9)
+	t.Assert(u.IsCharBoundary(0))
+	t.Assert(u.IsCharBoundary(1))
+	t.Assert(!u.IsCharBoundary(2))
+	t.Assert(!u.IsCharBoundary(3))
+	t.Assert(u.IsCharBoundary(4))
+	t.Assert(!u.IsCharBoundary(5))
+	t.Assert(!u.IsCharBoundary(6))
+	t.Assert(!u.IsCharBoundary(7))
+	t.Assert(u.IsCharBoundary(8))
+	t.Assert(u.IsCharBoundary(9))
+	t.Equal(u.SnapFloorBoundary(2), 1)
+	t.Equal(u.SnapCeilBoundary(2), 4)
+	t.Equal(u.SnapFloorBoundary(6), 4)
+	t.Equal(u.SnapCeilBoundary(6), 8)
+
+	// Insert inside middle of '中' snaps down to byte 1 -> never splits UTF-8.
+	_ = UnwrapOk(t, u.Insert(2, "!"))
+	t.Equal(u.ToString(), "a!中🚀b")
+	// Delete spanning mid-emoji snaps floor..ceil to delete the full emoji cleanly.
+	_ = UnwrapOk(t, u.Delete(6, 7))
+	t.Equal(u.ToString(), "a!中b")
+
+	// CRLF and LF mixed, including '\r' and '\n' split across two separate pieces.
+	var cr = UnwrapOk(t, TextRope.FromString("first\r"))
+	_ = UnwrapOk(t, cr.Insert(6, "\nsecond\nthird\r\n"))
+	t.Equal(cr.LineCount(), 4)
+	t.Equal(UnwrapOk(t, cr.LineText(0)), "first")
+	t.Equal(UnwrapOk(t, cr.LineText(1)), "second")
+	t.Equal(UnwrapOk(t, cr.LineText(2)), "third")
+	t.Equal(UnwrapOk(t, cr.LineText(3)), "")
+	t.Equal(UnwrapOk(t, cr.ByteToLineCol(7)), LineCol{ line: 1; col: 0 })
+	t.Equal(UnwrapOk(t, cr.LineToByte(2)), 14)
+}
+
+@Test
+fun TestCrossPieceKmpSearch(t: ^testing.Test) {
+	// Fragment "ababcababcabc" across 1-byte / 2-byte piece boundaries.
+	var r = TextRope.New()
+	let chunks: Array[String, 6] = ["ab", "ab", "c", "aba", "bca", "bc"]
+	var i: I64 = 0
+	for i < 6 {
+		_ = UnwrapOk(t, r.Insert(r.ByteLen(), chunks[i]))
+		i += 1
+	}
+	// Also force non-coalesced mid-piece splits.
+	var split = UnwrapOk(t, TextRope.FromString("00001111"))
+	_ = UnwrapOk(t, split.Insert(4, "X"))
+	_ = UnwrapOk(t, split.Insert(2, "Y"))
+	t.Equal(split.ToString(), "00Y00X1111")
+	match split.Find("Y00X11", 0) {
+		.Some(pos) => t.Equal(pos, 2)
+		.None => t.Assert(false)
+	}
+	// Start search after the match -> None.
+	match split.Find("Y00X11", 3) {
+		.Some(_) => t.Assert(false)
+		.None => t.Assert(true)
+	}
+
+	// Overlapping matches via KMP.
+	var ov = UnwrapOk(t, TextRope.FromString("aaaa"))
+	_ = UnwrapOk(t, ov.Insert(2, "aa"))
+	let all = ov.FindAll("aaa", 10)
+	t.Equal(all.Len(), 4)
+	t.Equal(all[0], 0)
+	t.Equal(all[1], 1)
+	t.Equal(all[2], 2)
+	t.Equal(all[3], 3)
+
+	// maxMatches respected.
+	t.Equal(ov.FindAll("aaa", 2).Len(), 2)
+
+	// Full string match sanity on `r`.
+	match r.Find("abcab", 0) {
+		.Some(p) => t.Equal(p, 2)
+		.None => t.Assert(false)
+	}
+	t.Equal(r.FindAll("abc", 10).Len(), 3)
+}
+
+@Test
+fun TestRandomizedDifferentialAgainstNaiveString(t: ^testing.Test) {
+	var state: U32 = 0x13579BDFu32
+	var rope = UnwrapOk(t, TextRope.FromString("seed-line-0\nline-1\r\nline-2\n"))
+	var naive = "seed-line-0\nline-1\r\nline-2\n"
+	let tokens: Array[String, 7] = ["a", "bc\n", "xyz", "\r\n", "12345", "line-", "\nend"]
+
+	// Record history for periodic undo/redo verification.
+	let snapshots: List[String] = [naive]
+
+	var step: I64 = 0
+	for step < 1200 {
+		state = state * 1664525u32 + 1013904223u32
+		let op = (state >> 28u32) % 10u32
+		if op < 5u32 {
+			// Insert random ASCII token at random offset.
+			state = state * 1664525u32 + 1013904223u32
+			let pos = if naive.Len() == 0 {
+				0
+			} else {
+				state as I64 % (naive.Len() + 1)
+			}
+			state = state * 1664525u32 + 1013904223u32
+			let tok = tokens[state as I64 % tokens.Len()]
+			_ = UnwrapOk(t, rope.Insert(pos, tok))
+			naive = naive.Slice(0, pos) + tok + naive.Slice(pos, naive.Len())
+			snapshots.Push(naive)
+		} else if op < 8u32 && naive.Len() > 0 {
+			// Delete random range.
+			state = state * 1664525u32 + 1013904223u32
+			let a = state as I64 % naive.Len()
+			state = state * 1664525u32 + 1013904223u32
+			let maxLen = if naive.Len() - a > 12 {
+				12
+			} else {
+				naive.Len() - a
+			}
+			let delLen = state as I64 % maxLen + 1
+			_ = UnwrapOk(t, rope.Delete(a, a + delLen))
+			naive = naive.Slice(0, a) + naive.Slice(a + delLen, naive.Len())
+			snapshots.Push(naive)
+		} else if op == 8u32 && rope.CanUndo() {
+			let did = UnwrapOk(t, rope.Undo())
+			t.Assert(did)
+			_ = snapshots.Pop()
+			naive = snapshots[snapshots.Len() - 1]
+		} else if op == 9u32 && naive.Len() > 2 {
+			// Random slice + ByteToLineCol + LineToByte invariant check.
+			state = state * 1664525u32 + 1013904223u32
+			let a = state as I64 % naive.Len()
+			let b = if a + 5 < naive.Len() {
+				a + 5
+			} else {
+				naive.Len()
+			}
+			t.Equal(UnwrapOk(t, rope.SliceBytes(a, b)), naive.Slice(a, b))
+			let lc = UnwrapOk(t, rope.ByteToLineCol(a))
+			let ls = UnwrapOk(t, rope.LineToByte(lc.line))
+			t.Equal(ls + lc.col, a)
+		}
+		// Fast content hash parity on every single step.
+		t.Equal(rope.ByteLen(), naive.Len())
+		t.Equal(rope.ContentHash64(), Fnv1aString(naive))
+		t.Equal(rope.LineCount(), CountLineFeeds(naive.Bytes()) + 1)
+		step += 1
+	}
+	t.Equal(rope.ToString(), naive)
+}
+
+@Test
+fun TestErrorHandlingLimitsAndUndoEviction(t: ^testing.Test) {
+	var r = TextRope.WithLimits(32, 3)
+	// Invalid ranges/offsets/lines.
+	t.Assert(IsErrKind(r.Insert(-1, "a"), .InvalidOffset))
+	t.Assert(IsErrKind(r.Insert(5, "a"), .InvalidOffset))
+	t.Assert(IsErrKind(r.Delete(-1, 0), .InvalidRange))
+	t.Assert(IsErrKind(r.Delete(0, 1), .InvalidRange))
+	t.Assert(IsErrKind(r.SliceBytes(0, 1), .InvalidRange))
+	t.Assert(IsErrKind(r.LineToByte(-1), .InvalidLine))
+	t.Assert(IsErrKind(r.LineToByte(1), .InvalidLine))
+	t.Assert(IsErrKind(r.LineText(1), .InvalidLine))
+	t.Assert(IsErrKind(r.ByteToLineCol(-1), .InvalidOffset))
+	t.Assert(IsErrKind(r.ByteToLineCol(1), .InvalidOffset))
+
+	// Flipped delete/slice ranges rejected.
+	_ = UnwrapOk(t, r.Insert(0, "abcdef"))
+	t.Assert(IsErrKind(r.Delete(4, 2), .InvalidRange))
+	t.Assert(IsErrKind(r.SliceBytes(4, 2), .InvalidRange))
+
+	// Exceeding maxDocBytes returns DocumentTooLarge cleanly.
+	t.Assert(IsErrKind(r.Insert(0, "012345678901234567890123456789"), .DocumentTooLarge))
+
+	// Undo eviction at maxUndoSteps = 3.
+	_ = UnwrapOk(t, r.Insert(6, "1"))
+	_ = UnwrapOk(t, r.Insert(7, "2"))
+	_ = UnwrapOk(t, r.Insert(8, "3"))
+	t.Equal(r.UndoLen(), 3)
+	t.Equal(r.ToString(), "abcdef123")
+	t.Assert(UnwrapOk(t, r.Undo()))
+	t.Assert(UnwrapOk(t, r.Undo()))
+	t.Assert(UnwrapOk(t, r.Undo()))
+	t.Assert(!UnwrapOk(t, r.Undo())) // oldest ("abcdef") was evicted
+	t.Equal(r.ToString(), "abcdef")
+	t.Assert(UnwrapOk(t, r.Redo()))
+	t.Equal(r.ToString(), "abcdef1")
+	r.ClearHistory()
+	t.Assert(!r.CanUndo())
+	t.Assert(!r.CanRedo())
+}
+
+@Test
+fun TestLarge100kLinesMidEditsAndBalancedHeight(t: ^testing.Test) {
+	let doc = MakeMultiLineDoc(100000)
+	var r = UnwrapOk(t, TextRope.FromString(doc))
+	t.Equal(r.LineCount(), 100001)
+	let midStart = UnwrapOk(t, r.LineToByte(50000))
+	t.Equal(UnwrapOk(t, r.LineText(50000)), "line-50000: hello world")
+
+	// 200 scattered edits near the middle; AVL height stays tightly logarithmic.
+	var i: I64 = 0
+	for i < 200 {
+		let off = midStart + i * 31
+		_ = UnwrapOk(t, r.Insert(off, "EDIT"))
+		i += 1
+	}
+	t.Assert(r.TreeHeight() <= 20)
+	t.Equal(r.ByteLen(), doc.Len() + 800)
+
+	// Undo all 200 edits -> byte-exact original hash.
+	i = 0
+	for i < 200 {
+		t.Assert(UnwrapOk(t, r.Undo()))
+		i += 1
+	}
+	t.Equal(r.ContentHash64(), Fnv1aString(doc))
+	t.Equal(r.LineCount(), 100001)
+}

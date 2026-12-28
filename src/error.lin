@@ -1,0 +1,57 @@
+//! Structured error types for `text-rope`.
+
+/// Error categories returned by `TextRope` operations.
+pub enum TextRopeErrorKind {
+	InvalidRange
+	InvalidLine
+	DocumentTooLarge
+	InvalidOffset
+}
+
+def TextRopeErrorKind: Eq, ToString {
+	pub fun Eq(self, other: TextRopeErrorKind) -> Bool {
+		match self {
+			.InvalidRange => match other {
+				.InvalidRange => true
+				_ => false
+			}
+			.InvalidLine => match other {
+				.InvalidLine => true
+				_ => false
+			}
+			.DocumentTooLarge => match other {
+				.DocumentTooLarge => true
+				_ => false
+			}
+			.InvalidOffset => match other {
+				.InvalidOffset => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidRange => "invalid_range"
+			.InvalidLine => "invalid_line"
+			.DocumentTooLarge => "document_too_large"
+			.InvalidOffset => "invalid_offset"
+		}
+	}
+}
+
+/// Structured error returned by `text-rope`.
+pub struct TextRopeError {
+	pub kind: TextRopeErrorKind
+	pub message: String
+}
+
+def TextRopeError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+pub fun NewError(kind: TextRopeErrorKind, message: String) -> TextRopeError {
+	TextRopeError{ kind: kind; message: message }
+}

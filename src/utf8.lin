@@ -1,0 +1,120 @@
+//! UTF-8 character boundary helpers, line-feed counting, and FNV-1a hashing.
+
+/// Returns `true` iff `b` is a UTF-8 continuation byte (`10xxxxxx`).
+@Inline
+pub fun IsUtf8Cont(b: U8) -> Bool {
+	(b & 0xC0u8) == 0x80u8
+}
+
+/// Returns `true` iff byte offset `idx` lies on a UTF-8 character boundary in `bytes`.
+pub fun IsCharBoundaryBytes(bytes: Slice[U8], idx: I64) -> Bool {
+	let n = bytes.Len()
+	if idx < 0 || idx > n {
+		return false
+	}
+	if idx == 0 || idx == n {
+		return true
+	}
+	!IsUtf8Cont(bytes[idx])
+}
+
+/// Clamps `idx` down to the nearest UTF-8 character boundary `<= idx`.
+pub fun SnapFloorBoundaryBytes(bytes: Slice[U8], idx: I64) -> I64 {
+	let n = bytes.Len()
+	var i = if idx < 0 {
+		0
+	} else if idx > n {
+		n
+	} else {
+		idx
+	}
+	for i > 0 && i < n && IsUtf8Cont(bytes[i]) {
+		i -= 1
+	}
+	i
+}
+
+/// Clamps `idx` up to the nearest UTF-8 character boundary `>= idx`.
+pub fun SnapCeilBoundaryBytes(bytes: Slice[U8], idx: I64) -> I64 {
+	let n = bytes.Len()
+	var i = if idx < 0 {
+		0
+	} else if idx > n {
+		n
+	} else {
+		idx
+	}
+	for i < n && IsUtf8Cont(bytes[i]) {
+		i += 1
+	}
+	i
+}
+
+/// Counts `\n` (`0x0A`) line terminators in `bytes`.
+/// Works identically for both LF (`\n`) and CRLF (`\r\n`), even if `\r` and `\n`
+/// are split across adjacent pieces.
+pub fun CountLineFeeds(bytes: Slice[U8]) -> I64 {
+	let n = bytes.Len()
+	var count: I64 = 0
+	var i: I64 = 0
+	for n - i >= 4 {
+		if bytes[i] == 10u8 {
+			count += 1
+		}
+		if bytes[i + 1] == 10u8 {
+			count += 1
+		}
+		if bytes[i + 2] == 10u8 {
+			count += 1
+		}
+		if bytes[i + 3] == 10u8 {
+			count += 1
+		}
+		i += 4
+	}
+	for i < n {
+		if bytes[i] == 10u8 {
+			count += 1
+		}
+		i += 1
+	}
+	count
+}
+
+/// Returns the byte offset of the `nth` (0-indexed) `\n` inside `bytes`, or `-1`.
+pub fun FindNthLineFeed(bytes: Slice[U8], target: I64) -> I64 {
+	if target < 0 {
+		return -1
+	}
+	let n = bytes.Len()
+	var seen: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		if bytes[i] == 10u8 {
+			if seen == target {
+				return i
+			}
+			seen += 1
+		}
+		i += 1
+	}
+	-1
+}
+
+/// Updates an FNV-1a 64-bit hash accumulator with `bytes`.
+pub fun Fnv1aUpdate(hIn: U64, bytes: Slice[U8]) -> U64 {
+	var h = hIn
+	let p: U64 = 1099511628211u64
+	let n = bytes.Len()
+	var i: I64 = 0
+	for i < n {
+		h = (h ^ (bytes[i] as U64)) * p
+		i += 1
+	}
+	h
+}
+
+/// Computes the 64-bit FNV-1a hash of `s`.
+pub fun Fnv1aString(s: String) -> U64 {
+	Fnv1aUpdate(14695981039346656037u64, s.Bytes())
+}
