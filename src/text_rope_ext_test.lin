@@ -1,0 +1,183 @@
+//! Extended differential, Unicode UTF-8 boundary, undo/redo branching, line-index,
+//! and concurrent-read tests for `text-rope`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+@Test
+fun TestDifferentialUnicodeMultiByteAgainstFlatString(t: ^testing.Test) {
+	var state: U32 = 0xCAFEBABEu32
+	var rope = UnwrapOk(t, TextRope.FromString("初始\n🚀line\r\ncafé"))
+	var naive = "初始\n🚀line\r\ncafé"
+	let tokens: Array[String, 7] = ["中", "🚀\n", "café\r\n", "한글", "a", "\n", "✨文本"]
+
+	var step: I64 = 0
+	for step < 500 {
+		state = state * 1664525u32 + 1013904223u32
+		let op = (state >> 28u32) % 8u32
+		if op < 5u32 {
+			state = state * 1664525u32 + 1013904223u32
+			let rawPos = if naive.Len() == 0 {
+				0
+			} else {
+				state as I64 % (naive.Len() + 1)
+			}
+			let snapped = rope.SnapFloorBoundary(rawPos)
+			t.Assert(rope.IsCharBoundary(snapped), "snapped floor must be UTF-8 boundary")
+			state = state * 1664525u32 + 1013904223u32
+			let tok = tokens[state as I64 % tokens.Len()]
+			_ = UnwrapOk(t, rope.Insert(rawPos, tok))
+			naive = naive.Slice(0, snapped) + tok + naive.Slice(snapped, naive.Len())
+		} else if naive.Len() > 0 {
+			state = state * 1664525u32 + 1013904223u32
+			let rawA = state as I64 % naive.Len()
+			state = state * 1664525u32 + 1013904223u32
+			let maxSpan = if naive.Len() - rawA > 10 {
+				10
+			} else {
+				naive.Len() - rawA
+			}
+			let rawB = rawA + state as I64 % maxSpan + 1
+			let a = rope.SnapFloorBoundary(rawA)
+			let b = rope.SnapCeilBoundary(rawB)
+			_ = UnwrapOk(t, rope.Delete(rawA, rawB))
+			naive = naive.Slice(0, a) + naive.Slice(b, naive.Len())
+		}
+		let cur = rope.ToString()
+		t.Assert(cur.IsValidUtf8(), "rope content must stay valid UTF-8")
+		t.Equal(rope.ByteLen(), naive.Len())
+		t.Equal(rope.ContentHash64(), Fnv1aString(naive))
+		t.Equal(rope.LineCount(), CountLineFeeds(naive.Bytes()) + 1)
+		step += 1
+	}
+	t.Equal(rope.ToString(), naive)
+}
+
+@Test
+fun TestUndoRedoBranchingAndFullChainReversibility(t: ^testing.Test) {
+	var r = UnwrapOk(t, TextRope.FromString("base"))
+	t.Assert(!r.CanUndo())
+	t.Assert(!r.CanRedo())
+
+	_ = UnwrapOk(t, r.Insert(4, "-one"))
+	_ = UnwrapOk(t, r.Insert(8, "-two"))
+	_ = UnwrapOk(t, r.Delete(4, 8))
+	t.Equal(r.ToString(), "base-two")
+	t.Equal(r.UndoLen(), 3)
+
+	// Undo twice -> "base-one".
+	t.Assert(UnwrapOk(t, r.Undo()))
+	t.Equal(r.ToString(), "base-one-two")
+	t.Assert(UnwrapOk(t, r.Undo()))
+	t.Equal(r.ToString(), "base-one")
+	t.Equal(r.RedoLen(), 2)
+
+	// Redo once -> "base-one-two".
+	t.Assert(UnwrapOk(t, r.Redo()))
+	t.Equal(r.ToString(), "base-one-two")
+	t.Equal(r.RedoLen(), 1)
+
+	// New edit clears redo branch.
+	_ = UnwrapOk(t, r.Insert(12, "-branch"))
+	t.Assert(!r.CanRedo())
+	t.Equal(r.RedoLen(), 0)
+	t.Equal(r.ToString(), "base-one-two-branch")
+
+	// Undo all the way back to initial "base".
+	for r.CanUndo() {
+		t.Assert(UnwrapOk(t, r.Undo()))
+	}
+	t.Equal(r.ToString(), "base")
+	t.Assert(!UnwrapOk(t, r.Undo()))
+}
+
+@Test
+fun TestCrossPieceUnicodeKmpSearchAndEdgeCases(t: ^testing.Test) {
+	var r = TextRope.New()
+	_ = UnwrapOk(t, r.Insert(0, "你好"))
+	_ = UnwrapOk(t, r.Insert(r.ByteLen(), "🚀世界"))
+	_ = UnwrapOk(t, r.Insert(r.ByteLen(), "你好🚀"))
+	// "你好🚀世界你好🚀" across 3 pieces.
+	match r.Find("好🚀世", 0) {
+		.Some(pos) => t.Equal(pos, 3)
+		.None => t.Fail("expected cross-piece UTF-8 KMP match")
+	}
+	let all = r.FindAll("你好🚀", 10)
+	t.Equal(all.Len(), 2)
+	t.Equal(all[0], 0)
+	t.Equal(all[1], 16)
+
+	// Edge cases: empty needle, needle longer than doc, fromByte beyond end, maxMatches=1 and default cap (0).
+	t.Equal(r.Find("not-found-very-long-needle-beyond-length", 0), .None)
+	t.Equal(r.Find("你好", 999), .None)
+	t.Equal(r.FindAll("", 10).Len(), 0)
+	t.Equal(r.FindAll("你好", 1).Len(), 1)
+	t.Equal(r.FindAll("你好", 0).Len(), 2)
+}
+
+@Test
+fun TestLineIndexingAllNewlineStylesAndByteRoundtrip(t: ^testing.Test) {
+	let sample = "\n\nalpha\r\n\r\nbeta\rgamma\n"
+	let r = UnwrapOk(t, TextRope.FromString(sample))
+	// Line breaks: 5 LF bytes -> 6 lines.
+	t.Equal(r.LineCount(), 6)
+	t.Equal(UnwrapOk(t, r.LineText(0)), "")
+	t.Equal(UnwrapOk(t, r.LineText(1)), "")
+	t.Equal(UnwrapOk(t, r.LineText(2)), "alpha")
+	t.Equal(UnwrapOk(t, r.LineText(3)), "")
+	t.Equal(UnwrapOk(t, r.LineText(4)), "beta\rgamma")
+	t.Equal(UnwrapOk(t, r.LineText(5)), "")
+
+	// Every byte offset satisfies LineToByte(lc.line) + lc.col == off.
+	var off: I64 = 0
+	for off <= r.ByteLen() {
+		let lc = UnwrapOk(t, r.ByteToLineCol(off))
+		let ls = UnwrapOk(t, r.LineToByte(lc.line))
+		t.Equal(ls + lc.col, off)
+		off += 1
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentReadOnlyRopeRaceSafe(t: ^testing.Test) {
+	let doc = MakeMultiLineDoc(400)
+	let rope = UnwrapOk(t, TextRope.FromString(doc))
+	let expectedHash = Fnv1aString(doc)
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 6 {
+		let wid = w
+		tasks.Push(spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 20 {
+				let ln = (wid * 17 + i * 7) % 400
+				match rope.LineText(ln) {
+					.Ok(txt) => {
+						if !txt.StartsWith("line-" + ln.ToString() + ":") {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if rope.ContentHash64() != expectedHash {
+					ok = false
+				}
+				if rope.Find("line-199", 0) == .None {
+					ok = false
+				}
+				i += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	for tk in tasks {
+		t.Assert(tk.Join(), "concurrent read-only rope operations must be race-free")
+	}
+}
