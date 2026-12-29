@@ -1,6 +1,17 @@
 # text-rope
 
+[English](README.md) | 简体中文
+
 纯 Lin 零依赖平衡 **AVL Piece-Tree** 大文本编辑核（面向 `lin-pad`、`lin-office`、`lin-workspace`、`lin-diagram`）。100% 纯安全 Lin（零 `unsafe`、零 FFI、零 GC 循环指针）。
+
+## 安装
+
+```toml
+[dependencies]
+"lin-community/text-rope" = "0.1.0"
+```
+
+需要 Lin `>=0.22.0`。
 
 ## 核心能力
 

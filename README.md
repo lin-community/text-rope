@@ -1,6 +1,17 @@
 # text-rope
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin zero-dependency balanced **AVL Piece-Tree** rope for large-document editing (`lin-pad`, `lin-office`, `lin-workspace`, `lin-diagram`). 100% pure safe Lin (zero `unsafe`, zero FFI, zero GC pointer cycles).
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/text-rope" = "0.1.0"
+```
+
+Requires Lin `>=0.22.0`.
 
 ## Features
 
