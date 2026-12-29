@@ -181,3 +181,55 @@ fun TestConcurrentReadOnlyRopeRaceSafe(t: ^testing.Test) {
 		t.Assert(tk.Join(), "concurrent read-only rope operations must be race-free")
 	}
 }
+
+@Test
+fun TestSimdLineFeedBoundariesAndFastTreePaths(t: ^testing.Test) {
+	// 1. Dense & boundary SIMD CountLineFeeds / FindNthLineFeed across 0..130 byte lengths.
+	let dense = "\n".Repeat(70)
+	t.Equal(CountLineFeeds(dense.Bytes()), 70)
+	var k: I64 = 0
+	for k < 70 {
+		t.Equal(FindNthLineFeed(dense.Bytes(), k), k)
+		k += 1
+	}
+	t.Equal(FindNthLineFeed(dense.Bytes(), 70), -1)
+	t.Equal(FindNthLineFeed(dense.Bytes(), -1), -1)
+
+	let sparse = "a".Repeat(15) + "\n" + "b".Repeat(16) + "\n" + "c".Repeat(31) + "\n" + "d".Repeat(64) + "\n" + "e"
+	t.Equal(CountLineFeeds(sparse.Bytes()), 4)
+	t.Equal(FindNthLineFeed(sparse.Bytes(), 0), 15)
+	t.Equal(FindNthLineFeed(sparse.Bytes(), 1), 32)
+	t.Equal(FindNthLineFeed(sparse.Bytes(), 2), 64)
+	t.Equal(FindNthLineFeed(sparse.Bytes(), 3), 129)
+	t.Equal(FindNthLineFeed(sparse.Bytes(), 4), -1)
+
+	// 2. Fast single-piece prefix/suffix trim, exact-node delete, leaf 3-node split, and repeated Undo/Redo reuse.
+	var rope = UnwrapOk(t, TextRope.FromString("0123456789abcdefghij\nklmnopqrst"))
+	let origHash = rope.ContentHash64()
+	_ = UnwrapOk(t, rope.Insert(10, "MID")) // leaf 3-node interior split
+	t.Equal(rope.ToString(), "0123456789MIDabcdefghij\nklmnopqrst")
+	_ = UnwrapOk(t, rope.Delete(0, 3)) // prefix trim
+	t.Equal(rope.ToString(), "3456789MIDabcdefghij\nklmnopqrst")
+	_ = UnwrapOk(t, rope.Delete(rope.ByteLen() - 4, rope.ByteLen())) // suffix trim
+	t.Equal(rope.ToString(), "3456789MIDabcdefghij\nklmnop")
+	_ = UnwrapOk(t, rope.Delete(7, 10)) // exact whole-node delete ("MID")
+	t.Equal(rope.ToString(), "3456789abcdefghij\nklmnop")
+
+	// Multi-piece and single-piece SliceBytes parity.
+	t.Equal(UnwrapOk(t, rope.SliceBytes(0, 4)), "3456")
+	t.Equal(UnwrapOk(t, rope.SliceBytes(5, 12)), "89abcde")
+
+	// Full undo -> redo -> undo cycle verifies addBuf reuse & exact reversibility.
+	var cycle: I64 = 0
+	for cycle < 3 {
+		for rope.CanUndo() {
+			t.Assert(UnwrapOk(t, rope.Undo()))
+		}
+		t.Equal(rope.ContentHash64(), origHash)
+		for rope.CanRedo() {
+			t.Assert(UnwrapOk(t, rope.Redo()))
+		}
+		t.Equal(rope.ToString(), "3456789abcdefghij\nklmnop")
+		cycle += 1
+	}
+}

@@ -8,10 +8,10 @@ Pure-Lin zero-dependency balanced **AVL Piece-Tree** rope for large-document edi
 
 ```toml
 [dependencies]
-"lin-community/text-rope" = "0.1.0"
+"lin-community/text-rope" = "0.1.2"
 ```
 
-Requires Lin `>=0.22.0`.
+Requires Lin `>=0.22.0-rc.1`.
 
 ## Features
 
@@ -30,15 +30,15 @@ Requires Lin `>=0.22.0`.
 
 ## Benchmarks
 
-Measured with `lin bench --samples 5 --compare p3_base .` on `aarch64-macos` (`lin 0.22.0-dev`, 100k-line 2.4 MB document):
+Measured with `lin bench . --opt speed --samples 5 --time 200ms` on `aarch64-macos` (`Lin 0.22.0-rc.1`, 100% pure safe Lin, **`0 unsafe`**, 100k-line 2.4 MB document):
 
-| Benchmark | Baseline (`p3_base`) | Optimized | Delta | Throughput | B/op | allocs/op |
+| Benchmark | Baseline (`0.1.1`) | Optimized (`0.1.2`) | Speedup | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchInsertMid100kLines` | `15.4 us` | `2.8 us` | **`-81.6%`** | - | `53 B` (was `369 B`) | `2` (was `4`) |
-| `BenchDeleteMid100kLines` | `1.5 us` | `2.8 us` | `+87.0%` | - | `84 B` (was `397 B`) | `2` (was `4`) |
-| `BenchLineToByte100kLines` (3 lookups) | `2.7 ms` | `24.7 us` | **`-99.1%`** | - | `0 B` | `0` |
-| `BenchSlice4KB` | `450.1 ns` | `531.8 ns` | `+18.2%` | **`7.17 GB/s`** | `4.0 KB` | `2` |
-| `BenchUndoRedo1k` | `4.6 ms` | `4.3 ms` | **`-7.6%`** | - | `8.1 KB` (was `306.3 KB`) | **`0` (was `2003`)** |
+| `BenchLineToByte100kLines` (3 lookups) | `15.6 us` (`0 B / 0a`) | **`5.9 us`** | **`2.64×`** | - | **`0 B`** | **`0`** |
+| `BenchInsertMid100kLines` | `3.0 us` (`53 B / 2a`) | **`1.3 us`** | **`2.31×`** | - | **`20 B`** | **`1`** |
+| `BenchDeleteMid100kLines` | `2.9 us` (`95 B / 2a`) | **`1.3 us`** | **`2.23×`** | - | **`58 B`** | **`1`** |
+| `BenchSlice4KB` | `540.9 ns` (`7.05 GB/s`, `4.0 KB / 2a`) | **`337.4 ns`** | **`1.60×`** | **`11.31 GB/s`** | `4.0 KB` | **`1`** |
+| `BenchUndoRedo1k` | `4.4 ms` (`4.3 KB / 0a`) | **`3.6 ms`** | **`1.22×`** | - | **`0 B`** | **`0`** |
 
 ## License
 

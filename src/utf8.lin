@@ -1,5 +1,8 @@
 //! UTF-8 character boundary helpers, line-feed counting, and FNV-1a hashing.
 
+import core.bits
+import core.simd
+
 /// Returns `true` iff `b` is a UTF-8 continuation byte (`10xxxxxx`).
 @Inline
 pub fun IsUtf8Cont(b: U8) -> Bool {
@@ -50,27 +53,28 @@ pub fun SnapCeilBoundaryBytes(bytes: Slice[U8], idx: I64) -> I64 {
 	i
 }
 
-/// Counts `\n` (`0x0A`) line terminators in `bytes`.
+/// Counts `\n` (`0x0A`) line terminators in `bytes` using safe SIMD `U8x16`.
 /// Works identically for both LF (`\n`) and CRLF (`\r\n`), even if `\r` and `\n`
 /// are split across adjacent pieces.
 pub fun CountLineFeeds(bytes: Slice[U8]) -> I64 {
 	let n = bytes.Len()
 	var count: I64 = 0
 	var i: I64 = 0
-	for n - i >= 4 {
-		if bytes[i] == 10u8 {
-			count += 1
+	if n >= 16 {
+		let nl = simd.U8x16.Splat(10u8)
+		for i + 64 <= n {
+			let m0 = simd.U8x16.LoadSlice(bytes, i).EqMask(nl)
+			let m1 = simd.U8x16.LoadSlice(bytes, i + 16).EqMask(nl)
+			let m2 = simd.U8x16.LoadSlice(bytes, i + 32).EqMask(nl)
+			let m3 = simd.U8x16.LoadSlice(bytes, i + 48).EqMask(nl)
+			count += (bits.CountOnes32(m0) + bits.CountOnes32(m1) + bits.CountOnes32(m2) + bits.CountOnes32(m3)) as I64
+			i += 64
 		}
-		if bytes[i + 1] == 10u8 {
-			count += 1
+		for i + 16 <= n {
+			let m = simd.U8x16.LoadSlice(bytes, i).EqMask(nl)
+			count += bits.CountOnes32(m) as I64
+			i += 16
 		}
-		if bytes[i + 2] == 10u8 {
-			count += 1
-		}
-		if bytes[i + 3] == 10u8 {
-			count += 1
-		}
-		i += 4
 	}
 	for i < n {
 		if bytes[i] == 10u8 {
@@ -89,6 +93,26 @@ pub fun FindNthLineFeed(bytes: Slice[U8], target: I64) -> I64 {
 	let n = bytes.Len()
 	var seen: I64 = 0
 	var i: I64 = 0
+	if n >= 16 {
+		let nl = simd.U8x16.Splat(10u8)
+		for i + 16 <= n {
+			var mask = simd.U8x16.LoadSlice(bytes, i).EqMask(nl)
+			if mask != 0u32 {
+				let c = bits.CountOnes32(mask) as I64
+				if seen + c > target {
+					var skip = target - seen
+					for skip > 0 {
+						let prev = mask - 1u32
+						mask = mask & prev
+						skip -= 1
+					}
+					return i + bits.TrailingZeros32(mask) as I64
+				}
+				seen += c
+			}
+			i += 16
+		}
+	}
 	for i < n {
 		if bytes[i] == 10u8 {
 			if seen == target {
