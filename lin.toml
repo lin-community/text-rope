@@ -1,7 +1,7 @@
 [package]
 name = "text-rope"
 version = "0.1.0"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin zero-dependency balanced AVL piece-tree rope for large-document editing, UTF-8 safe boundaries, line indexing, cross-piece KMP search, and bounded undo/redo."
 description_zh = "纯 Lin 零依赖平衡 AVL Piece-Tree 大文本编辑核，支持 UTF-8 字符边界安全、O(log P) 行号映射、跨片段 KMP 检索与有界 Undo/Redo。"
