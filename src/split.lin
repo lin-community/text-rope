@@ -1,0 +1,164 @@
+//! AVL piece-tree splitting, adjacent piece coalescing, and subtree node recycling.
+
+/// Tries to coalesce adjacent contiguous spans from the same backing buffer.
+@Inline
+fun TryCoalesce(a: Piece, b: Piece) -> ?Piece {
+	if a.isAdd == b.isAdd && a.start + a.len == b.start {
+		return .Some(Piece{
+			isAdd: a.isAdd
+			start: a.start
+			len: a.len + b.len
+			lfCount: a.lfCount + b.lfCount
+		})
+	}
+	.None
+}
+
+fun RecycleSubtree(nodes: List[PieceNode], freeList: List[I64], root: I64) {
+	if root == NIL_NODE {
+		return
+	}
+	var stack: Array[I64, 64] = Array.Zero()
+	var sp: I64 = 0
+	stack[sp] = root
+	sp += 1
+	for sp > 0 {
+		sp -= 1
+		let idx = stack[sp]
+		let n = nodes[idx]
+		if n.left != NIL_NODE {
+			if sp < 64 {
+				stack[sp] = n.left
+				sp += 1
+			} else {
+				RecycleSubtree(nodes, freeList, n.left)
+			}
+		}
+		if n.right != NIL_NODE {
+			if sp < 64 {
+				stack[sp] = n.right
+				sp += 1
+			} else {
+				RecycleSubtree(nodes, freeList, n.right)
+			}
+		}
+		freeList.Push(idx)
+	}
+}
+
+/// Splits `root` at byte offset `pos` (`0 <= pos <= subtreeBytes`).
+fun SplitTree(
+	origBuf: List[U8],
+	addBuf: List[U8],
+	nodes: List[PieceNode],
+	freeList: List[I64],
+	root: I64,
+	pos: I64,
+) -> SplitPair {
+	if root == NIL_NODE {
+		return SplitPair{ left: NIL_NODE; right: NIL_NODE }
+	}
+	if pos <= 0 {
+		return SplitPair{ left: NIL_NODE; right: root }
+	}
+	if pos >= nodes[root].subtreeBytes {
+		return SplitPair{ left: root; right: NIL_NODE }
+	}
+	let n = nodes[root]
+	let leftBytes = NodeBytes(nodes, n.left)
+	if pos < leftBytes {
+		let sp = SplitTree(origBuf, addBuf, nodes, freeList, n.left, pos)
+		var rn = nodes[root]
+		rn.left = NIL_NODE
+		nodes[root] = rn
+		PullNode(nodes, root)
+		let right = JoinWithMid(nodes, sp.right, root, n.right)
+		return SplitPair{ left: sp.left; right: right }
+	}
+	if pos == leftBytes {
+		var rn = nodes[root]
+		rn.left = NIL_NODE
+		nodes[root] = rn
+		PullNode(nodes, root)
+		let right = JoinWithMid(nodes, NIL_NODE, root, n.right)
+		return SplitPair{ left: n.left; right: right }
+	}
+	let inPiece = pos - leftBytes
+	if inPiece < n.piece.len {
+		// Split this piece at `inPiece`, counting `\n` on the shorter half only.
+		let p = n.piece
+		let raw = PieceSliceRaw(origBuf, addBuf, p)
+		let leftLfs = if inPiece <= p.len - inPiece {
+			CountLineFeeds(raw[0..inPiece])
+		} else {
+			p.lfCount - CountLineFeeds(raw[inPiece..p.len])
+		}
+		let rightLfs = p.lfCount - leftLfs
+		let lp = Piece{
+			isAdd: p.isAdd
+			start: p.start
+			len: inPiece
+			lfCount: leftLfs
+		}
+		let rp = Piece{
+			isAdd: p.isAdd
+			start: p.start + inPiece
+			len: p.len - inPiece
+			lfCount: rightLfs
+		}
+		var ln = nodes[root]
+		ln.piece = lp
+		ln.left = NIL_NODE
+		ln.right = NIL_NODE
+		nodes[root] = ln
+		PullNode(nodes, root)
+		let rIdx = AllocNode(nodes, freeList, rp)
+		let left = JoinWithMid(nodes, n.left, root, NIL_NODE)
+		let right = JoinWithMid(nodes, NIL_NODE, rIdx, n.right)
+		return SplitPair{ left: left; right: right }
+	}
+	if inPiece == n.piece.len {
+		var ln = nodes[root]
+		ln.right = NIL_NODE
+		nodes[root] = ln
+		PullNode(nodes, root)
+		let left = JoinWithMid(nodes, n.left, root, NIL_NODE)
+		return SplitPair{ left: left; right: n.right }
+	}
+	let sp = SplitTree(origBuf, addBuf, nodes, freeList, n.right, inPiece - n.piece.len)
+	var ln = nodes[root]
+	ln.right = NIL_NODE
+	nodes[root] = ln
+	PullNode(nodes, root)
+	let left = JoinWithMid(nodes, n.left, root, sp.left)
+	SplitPair{ left: left; right: sp.right }
+}
+
+/// Attempts to coalesce the rightmost piece of `root` with `mid` (returns true if merged).
+fun CoalesceRightmost(nodes: List[PieceNode], root: I64, mid: Piece) -> Bool {
+	if root == NIL_NODE {
+		return false
+	}
+	var cur = root
+	for nodes[cur].right != NIL_NODE {
+		cur = nodes[cur].right
+	}
+	if let .Some(merged) = TryCoalesce(nodes[cur].piece, mid) {
+		var cn = nodes[cur]
+		cn.piece = merged
+		nodes[cur] = cn
+		// Update metadata along root -> cur path using zero-alloc stack array.
+		var path: Array[I64, 64] = Array.Zero()
+		var pLen: I64 = 0
+		var walk = root
+		for walk != cur && pLen < 64 {
+			path[pLen] = walk
+			pLen += 1
+			walk = nodes[walk].right
+		}
+		PullNode(nodes, cur)
+		PullPath(nodes, var path, pLen)
+		return true
+	}
+	false
+}

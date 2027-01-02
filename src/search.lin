@@ -1,0 +1,153 @@
+//! Cross-piece streaming KMP substring search (`O(N + M)` worst-case, DoS-safe).
+
+fun BuildKmpLps(pat: Slice[U8]) -> List[I64] {
+	let m = pat.Len()
+	let lps = List[I64].WithCapacity(m)
+	var i: I64 = 0
+	for i < m {
+		lps.Push(0)
+		i += 1
+	}
+	var len: I64 = 0
+	i = 1
+	for i < m {
+		if pat[i] == pat[len] {
+			len += 1
+			lps[i] = len
+			i += 1
+		} else if len > 0 {
+			len = lps[len - 1]
+		} else {
+			lps[i] = 0
+			i += 1
+		}
+	}
+	lps
+}
+
+fun ScanPieceKmp(
+	sl: Slice[U8],
+	pat: Slice[U8],
+	lps: Slice[I64],
+	pStart: I64,
+	scanFrom: I64,
+	jIn: I64,
+	maxMatches: I64,
+	out: List[I64],
+) -> I64 {
+	let m = pat.Len()
+	let plen = sl.Len()
+	var j = jIn
+	var i = scanFrom
+	for i < plen {
+		let b = sl[i]
+		for j > 0 && pat[j] != b {
+			j = lps[j - 1]
+		}
+		if pat[j] == b {
+			j += 1
+		}
+		if j == m {
+			out.Push(pStart + i - m + 1)
+			j = lps[j - 1]
+			if out.Len() >= maxMatches {
+				return j
+			}
+		}
+		i += 1
+	}
+	j
+}
+
+fun SearchKmpTree(rope: TextRope, pat: Slice[U8], lps: Slice[I64], fromByte: I64, maxMatches: I64, out: List[I64]) {
+	let m = pat.Len()
+	let total = rope.ByteLen()
+	if m == 0 || maxMatches <= 0 || fromByte >= total || total - fromByte < m {
+		return
+	}
+	var j: I64 = 0
+	var docPos: I64 = 0
+	// Iterative in-order traversal over pieces starting at `fromByte`.
+	let stack = List[I64].WithCapacity(40)
+	var cur = rope.root
+	for cur != NIL_NODE || stack.Len() > 0 {
+		for cur != NIL_NODE {
+			let leftBytes = NodeBytes(rope.nodes, rope.nodes[cur].left)
+			let subBytes = rope.nodes[cur].subtreeBytes
+			// Skip entire subtree if it ends before `fromByte`.
+			if docPos + subBytes <= fromByte {
+				docPos += subBytes
+				cur = NIL_NODE
+				break
+			}
+			stack.Push(cur)
+			if docPos + leftBytes <= fromByte {
+				docPos += leftBytes
+				cur = NIL_NODE
+			} else {
+				cur = rope.nodes[cur].left
+			}
+		}
+		let nodeIdx = match stack.Pop() {
+			.Some(idx) => idx
+			.None => break
+		}
+		let n = rope.nodes[nodeIdx]
+		let p = n.piece
+		let pStart = docPos
+		let pEnd = pStart + p.len
+		if pEnd > fromByte {
+			let scanFrom = if fromByte > pStart {
+				fromByte - pStart
+			} else {
+				0
+			}
+			j = ScanPieceKmp(BufSlice(rope, p), pat, lps, pStart, scanFrom, j, maxMatches, out)
+			if out.Len() >= maxMatches {
+				return
+			}
+		}
+		docPos = pEnd
+		cur = n.right
+	}
+}
+
+def TextRope {
+	/// Finds the first byte offset `>= fromByte` matching `pattern` across arbitrary piece boundaries.
+	pub fun Find(self, pattern: String, fromByte: I64) -> ?I64 {
+		let pat = pattern.Bytes()
+		if pat.Len() == 0 {
+			let start = if fromByte < 0 { 0 } else { fromByte }
+			if start <= self.ByteLen() {
+				return .Some(start)
+			}
+			return .None
+		}
+		let start = if fromByte < 0 { 0 } else { fromByte }
+		let lps = BuildKmpLps(pat)
+		let matches: List[I64] = []
+		SearchKmpTree(self, pat, lps.AsSlice(), start, 1, matches)
+		if matches.Len() > 0 {
+			.Some(matches[0])
+		} else {
+			.None
+		}
+	}
+
+	/// Finds all matches of `pattern` across arbitrary piece boundaries (capped at `maxMatches`).
+	pub fun FindAll(self, pattern: String, maxMatches: I64) -> List[I64] {
+		let pat = pattern.Bytes()
+		let cap = if maxMatches <= 0 || maxMatches > MAX_FIND_MATCHES {
+			MAX_FIND_MATCHES
+		} else {
+			maxMatches
+		}
+		let matches: List[I64] = []
+		if pat.Len() == 0 {
+			return matches
+		}
+		let lps = BuildKmpLps(pat)
+		SearchKmpTree(self, pat, lps.AsSlice(), 0, cap, matches)
+		matches
+	}
+}

@@ -1,0 +1,212 @@
+//! Line indexing, byte-range slicing, materialization, and streaming content hashing.
+
+fun CollectRangeIntoSb(rope: TextRope, root: I64, start: I64, end: I64, var sb: StringBuilder) {
+	if root == NIL_NODE || start >= end {
+		return
+	}
+	let n = rope.nodes[root]
+	if end <= 0 || start >= n.subtreeBytes {
+		return
+	}
+	let leftBytes = NodeBytes(rope.nodes, n.left)
+	if start < leftBytes {
+		CollectRangeIntoSb(rope, n.left, start, if end < leftBytes { end } else { leftBytes }, var sb)
+	}
+	let pieceEnd = leftBytes + n.piece.len
+	if end > leftBytes && start < pieceEnd {
+		let s = if start > leftBytes {
+			start - leftBytes
+		} else {
+			0
+		}
+		let e = if end < pieceEnd {
+			end - leftBytes
+		} else {
+			n.piece.len
+		}
+		let sl = BufSlice(rope, n.piece)
+		sb.AppendSlice(sl[s..e])
+	}
+	if end > pieceEnd {
+		CollectRangeIntoSb(rope, n.right, start - pieceEnd, end - pieceEnd, var sb)
+	}
+}
+
+def TextRope {
+	/// Returns the starting byte offset of 0-indexed `line` (`O(log P)`).
+	pub fun LineToByte(self, line: I64) -> I64 ! TextRopeError {
+		let totalLines = self.LineCount()
+		if line < 0 || line >= totalLines {
+			return .Err(NewError(.InvalidLine, "text-rope: line index out of range"))
+		}
+		if line == 0 {
+			return .Ok(0)
+		}
+		let nodesSl = self.nodes.AsSlice()
+		var targetLf = line - 1
+		var byteBase: I64 = 0
+		var cur = self.root
+		for cur != NIL_NODE {
+			let n = nodesSl[cur]
+			var leftLfs: I64 = 0
+			var leftBytes: I64 = 0
+			if n.left != NIL_NODE {
+				let ln = nodesSl[n.left]
+				leftLfs = ln.subtreeLfs
+				leftBytes = ln.subtreeBytes
+			}
+			if targetLf < leftLfs {
+				cur = n.left
+			} else if targetLf < leftLfs + n.piece.lfCount {
+				let sl = BufSlice(self, n.piece)
+				let rel = FindNthLineFeed(sl, targetLf - leftLfs)
+				return .Ok(byteBase + leftBytes + rel + 1)
+			} else {
+				targetLf -= leftLfs + n.piece.lfCount
+				byteBase += leftBytes + n.piece.len
+				cur = n.right
+			}
+		}
+		.Err(NewError(.InvalidLine, "text-rope: line index out of range"))
+	}
+
+	/// Maps byte offset `byteOffset` to 0-indexed `(line, col)` (`O(log P)`).
+	pub fun ByteToLineCol(self, byteOffset: I64) -> LineCol ! TextRopeError {
+		let total = self.ByteLen()
+		if byteOffset < 0 || byteOffset > total {
+			return .Err(NewError(.InvalidOffset, "text-rope: byte offset out of range"))
+		}
+		if byteOffset == 0 {
+			return .Ok(LineCol{ line: 0; col: 0 })
+		}
+		var line: I64 = 0
+		var rem = byteOffset
+		var cur = self.root
+		for cur != NIL_NODE {
+			let n = self.nodes[cur]
+			let lb = NodeBytes(self.nodes, n.left)
+			let ll = NodeLfs(self.nodes, n.left)
+			if rem < lb {
+				cur = n.left
+			} else if rem <= lb + n.piece.len {
+				let sl = BufSlice(self, n.piece)
+				line += ll + CountLineFeeds(sl[0..rem - lb])
+				break
+			} else {
+				rem -= lb + n.piece.len
+				line += ll + n.piece.lfCount
+				cur = n.right
+			}
+		}
+		let lineStart = try self.LineToByte(line)
+		.Ok(LineCol{ line: line; col: byteOffset - lineStart })
+	}
+
+	/// Returns the text of 0-indexed `line`, stripping trailing `\n` or `\r\n`
+	/// (including `\r\n` split across two adjacent pieces).
+	pub fun LineText(self, line: I64) -> String ! TextRopeError {
+		let totalLines = self.LineCount()
+		if line < 0 || line >= totalLines {
+			return .Err(NewError(.InvalidLine, "text-rope: line index out of range"))
+		}
+		let start = try self.LineToByte(line)
+		let endIncl = if line + 1 < totalLines {
+			let nextStart = try self.LineToByte(line + 1)
+			nextStart - 1 // strip trailing '\n'
+		} else {
+			self.ByteLen()
+		}
+		var end = endIncl
+		if end > start {
+			if let .Ok(last) = self.ByteAt(end - 1) {
+				if last == 13u8 { // '\r'
+					end -= 1
+				}
+			}
+		}
+		self.SliceBytes(start, end)
+	}
+
+	/// Appends `[startByte, endByte)` into `sb` without intermediate allocation.
+	pub fun SliceBytesInto(self, startByte: I64, endByte: I64, var sb: StringBuilder) -> Unit ! TextRopeError {
+		let total = self.ByteLen()
+		if startByte < 0 || endByte < 0 || endByte < startByte || endByte > total {
+			return .Err(NewError(.InvalidRange, "text-rope: invalid slice byte range"))
+		}
+		if startByte == endByte {
+			return .Ok(.())
+		}
+		CollectRangeIntoSb(self, self.root, startByte, endByte, var sb)
+		.Ok(.())
+	}
+
+	/// Returns the byte slice `[startByte, endByte)` as a `String`.
+	pub fun SliceBytes(self, startByte: I64, endByte: I64) -> String ! TextRopeError {
+		let total = self.ByteLen()
+		if startByte < 0 || endByte < 0 || endByte < startByte || endByte > total {
+			return .Err(NewError(.InvalidRange, "text-rope: invalid slice byte range"))
+		}
+		let want = endByte - startByte
+		if want == 0 {
+			return .Ok("")
+		}
+		// Single-piece fast path: zero StringBuilder intermediate allocation & copy.
+		let nodesSl = self.nodes.AsSlice()
+		var cur = self.root
+		var rem = startByte
+		for cur != NIL_NODE {
+			let n = nodesSl[cur]
+			let lb = if n.left == NIL_NODE {
+				0
+			} else {
+				nodesSl[n.left].subtreeBytes
+			}
+			if rem < lb {
+				cur = n.left
+			} else if rem < lb + n.piece.len {
+				let inPiece = rem - lb
+				if inPiece + want <= n.piece.len {
+					let sl = BufSlice(self, n.piece)
+					return .Ok(String.FromBytes(sl[inPiece..inPiece + want]))
+				}
+				break
+			} else {
+				rem -= lb + n.piece.len
+				cur = n.right
+			}
+		}
+		var sb = StringBuilder.WithCapacity(want)
+		CollectRangeIntoSb(self, self.root, startByte, endByte, var sb)
+		.Ok(sb.Build())
+	}
+
+	/// Materializes the entire document into a `String`.
+	pub fun ToString(self) -> String {
+		let total = self.ByteLen()
+		if total == 0 {
+			return ""
+		}
+		var sb = StringBuilder.WithCapacity(total)
+		CollectRangeIntoSb(self, self.root, 0, total, var sb)
+		sb.Build()
+	}
+
+	/// Computes the 64-bit FNV-1a content hash directly over pieces (no full concatenation).
+	pub fun ContentHash64(self) -> U64 {
+		var h: U64 = 14695981039346656037u64
+		let stack = List[I64].WithCapacity(40)
+		var cur = self.root
+		for cur != NIL_NODE || stack.Len() > 0 {
+			for cur != NIL_NODE {
+				stack.Push(cur)
+				cur = self.nodes[cur].left
+			}
+			if let .Some(idx) = stack.Pop() {
+				let n = self.nodes[idx]
+				h = Fnv1aUpdate(h, BufSlice(self, n.piece))
+				cur = n.right
+			}
+		}
+		h
+	}
+}

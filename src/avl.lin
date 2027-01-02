@@ -1,0 +1,298 @@
+//! Arena-indexed AVL piece-tree primitives: node metadata, rotations, Adams/Blelloch
+//! balanced `SplitTree` / `JoinTrees`, piece coalescing, and free-list node recycling.
+
+const NIL_NODE: I64 = -1
+
+/// Single contiguous span inside either `origBuf` or `addBuf`.
+struct Piece {
+	isAdd: Bool
+	start: I64
+	len: I64
+	lfCount: I64
+}
+
+/// Arena-indexed AVL tree node.
+struct PieceNode {
+	piece: Piece
+	left: I64
+	right: I64
+	height: I64
+	subtreeBytes: I64
+	subtreeLfs: I64
+	subtreePieces: I64
+}
+
+struct SplitPair {
+	left: I64
+	right: I64
+}
+
+@Inline
+fun NodeHeight(nodes: List[PieceNode], idx: I64) -> I64 {
+	if idx == NIL_NODE {
+		0
+	} else {
+		nodes[idx].height
+	}
+}
+
+@Inline
+fun NodeBytes(nodes: List[PieceNode], idx: I64) -> I64 {
+	if idx == NIL_NODE {
+		0
+	} else {
+		nodes[idx].subtreeBytes
+	}
+}
+
+@Inline
+fun NodeLfs(nodes: List[PieceNode], idx: I64) -> I64 {
+	if idx == NIL_NODE {
+		0
+	} else {
+		nodes[idx].subtreeLfs
+	}
+}
+
+@Inline
+fun NodePieces(nodes: List[PieceNode], idx: I64) -> I64 {
+	if idx == NIL_NODE {
+		0
+	} else {
+		nodes[idx].subtreePieces
+	}
+}
+
+@Inline
+fun PieceSliceRaw(origBuf: List[U8], addBuf: List[U8], p: Piece) -> Slice[U8] {
+	if p.isAdd {
+		addBuf.AsSlice()[p.start..p.start + p.len]
+	} else {
+		origBuf.AsSlice()[p.start..p.start + p.len]
+	}
+}
+
+@Inline
+fun SliceHeight(sl: Slice[PieceNode], idx: I64) -> I64 {
+	if idx == NIL_NODE { 0 } else { sl[idx].height }
+}
+
+@Inline
+fun PullNodeSlice(sl: Slice[PieceNode], idx: I64) -> I64 {
+	if idx == NIL_NODE {
+		return 0
+	}
+	var n = sl[idx]
+	var lh: I64 = 0
+	var lb: I64 = 0
+	var ll: I64 = 0
+	var lp: I64 = 0
+	if n.left != NIL_NODE {
+		let l = sl[n.left]
+		lh = l.height
+		lb = l.subtreeBytes
+		ll = l.subtreeLfs
+		lp = l.subtreePieces
+	}
+	var rh: I64 = 0
+	var rb: I64 = 0
+	var rl: I64 = 0
+	var rp: I64 = 0
+	if n.right != NIL_NODE {
+		let r = sl[n.right]
+		rh = r.height
+		rb = r.subtreeBytes
+		rl = r.subtreeLfs
+		rp = r.subtreePieces
+	}
+	n.height = (if lh > rh { lh } else { rh }) + 1
+	n.subtreeBytes = lb + n.piece.len + rb
+	n.subtreeLfs = ll + n.piece.lfCount + rl
+	n.subtreePieces = lp + 1 + rp
+	sl[idx] = n
+	lh - rh
+}
+
+fun PullNode(nodes: List[PieceNode], idx: I64) {
+	_ = PullNodeSlice(nodes.AsSlice(), idx)
+}
+
+fun RotateRightSlice(sl: Slice[PieceNode], y: I64) -> I64 {
+	var yn = sl[y]
+	let x = yn.left
+	var xn = sl[x]
+	yn.left = xn.right
+	sl[y] = yn
+	xn.right = y
+	sl[x] = xn
+	_ = PullNodeSlice(sl, y)
+	_ = PullNodeSlice(sl, x)
+	x
+}
+
+fun RotateLeftSlice(sl: Slice[PieceNode], x: I64) -> I64 {
+	var xn = sl[x]
+	let y = xn.right
+	var yn = sl[y]
+	xn.right = yn.left
+	sl[x] = xn
+	yn.left = x
+	sl[y] = yn
+	_ = PullNodeSlice(sl, x)
+	_ = PullNodeSlice(sl, y)
+	y
+}
+
+fun BalanceNodeSlice(sl: Slice[PieceNode], idx: I64) -> I64 {
+	if idx == NIL_NODE {
+		return NIL_NODE
+	}
+	let bal = PullNodeSlice(sl, idx)
+	if bal > 1 {
+		var cur = sl[idx]
+		let left = cur.left
+		let ln = sl[left]
+		if SliceHeight(sl, ln.left) < SliceHeight(sl, ln.right) {
+			cur.left = RotateLeftSlice(sl, left)
+			sl[idx] = cur
+		}
+		return RotateRightSlice(sl, idx)
+	}
+	if bal < -1 {
+		var cur = sl[idx]
+		let right = cur.right
+		let rn = sl[right]
+		if SliceHeight(sl, rn.right) < SliceHeight(sl, rn.left) {
+			cur.right = RotateRightSlice(sl, right)
+			sl[idx] = cur
+		}
+		return RotateLeftSlice(sl, idx)
+	}
+	idx
+}
+
+@Inline
+fun BalanceNode(nodes: List[PieceNode], idx: I64) -> I64 {
+	BalanceNodeSlice(nodes.AsSlice(), idx)
+}
+
+@Inline
+fun PullPath(nodes: List[PieceNode], var path: Array[I64, 64], depth: I64) {
+	let sl = nodes.AsSlice()
+	var di = depth - 1
+	for di >= 0 {
+		_ = PullNodeSlice(sl, path[di])
+		di -= 1
+	}
+}
+
+@Inline
+fun RebalancePath(
+	nodes: List[PieceNode],
+	var path: Array[I64, 64],
+	var goRight: Array[U8, 64],
+	depth: I64,
+	startChild: I64,
+) -> I64 {
+	let sl = nodes.AsSlice()
+	var child = startChild
+	var di = depth - 1
+	for di >= 0 {
+		let pIdx = path[di]
+		var pn = sl[pIdx]
+		if goRight[di] == 0u8 {
+			pn.left = child
+		} else {
+			pn.right = child
+		}
+		sl[pIdx] = pn
+		child = BalanceNodeSlice(sl, pIdx)
+		di -= 1
+	}
+	child
+}
+
+fun JoinWithMidSlice(sl: Slice[PieceNode], left: I64, mid: I64, right: I64) -> I64 {
+	let lh = SliceHeight(sl, left)
+	let rh = SliceHeight(sl, right)
+	if lh > rh + 1 {
+		var ln = sl[left]
+		ln.right = JoinWithMidSlice(sl, ln.right, mid, right)
+		sl[left] = ln
+		return BalanceNodeSlice(sl, left)
+	}
+	if rh > lh + 1 {
+		var rn = sl[right]
+		rn.left = JoinWithMidSlice(sl, left, mid, rn.left)
+		sl[right] = rn
+		return BalanceNodeSlice(sl, right)
+	}
+	var mn = sl[mid]
+	mn.left = left
+	mn.right = right
+	sl[mid] = mn
+	BalanceNodeSlice(sl, mid)
+}
+
+/// Joins `left` and `right` subtrees around a pivot node `mid` (maintaining AVL invariant).
+@Inline
+fun JoinWithMid(nodes: List[PieceNode], left: I64, mid: I64, right: I64) -> I64 {
+	JoinWithMidSlice(nodes.AsSlice(), left, mid, right)
+}
+
+fun PopMinNodeSlice(sl: Slice[PieceNode], root: I64) -> SplitPair {
+	let l = sl[root].left
+	if l == NIL_NODE {
+		let r = sl[root].right
+		var mn = sl[root]
+		mn.left = NIL_NODE
+		mn.right = NIL_NODE
+		sl[root] = mn
+		_ = PullNodeSlice(sl, root)
+		return SplitPair{ left: root; right: r }
+	}
+	let sub = PopMinNodeSlice(sl, l)
+	var rn = sl[root]
+	rn.left = sub.right
+	sl[root] = rn
+	SplitPair{ left: sub.left; right: BalanceNodeSlice(sl, root) }
+}
+
+@Inline
+fun PopMinNode(nodes: List[PieceNode], root: I64) -> SplitPair {
+	PopMinNodeSlice(nodes.AsSlice(), root)
+}
+
+/// Joins two adjacent AVL subtrees (no mid node required).
+fun JoinTrees(nodes: List[PieceNode], left: I64, right: I64) -> I64 {
+	if left == NIL_NODE {
+		return right
+	}
+	if right == NIL_NODE {
+		return left
+	}
+	let sl = nodes.AsSlice()
+	let popped = PopMinNodeSlice(sl, right)
+	JoinWithMidSlice(sl, left, popped.left, popped.right)
+}
+
+fun AllocNode(nodes: List[PieceNode], freeList: List[I64], p: Piece) -> I64 {
+	let node = PieceNode{
+		piece: p
+		left: NIL_NODE
+		right: NIL_NODE
+		height: 1
+		subtreeBytes: p.len
+		subtreeLfs: p.lfCount
+		subtreePieces: 1
+	}
+	if freeList.Len() > 0 {
+		if let .Some(idx) = freeList.Pop() {
+			nodes[idx] = node
+			return idx
+		}
+	}
+	let idx = nodes.Len()
+	nodes.Push(node)
+	idx
+}

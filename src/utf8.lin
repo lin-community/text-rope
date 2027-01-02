@@ -85,6 +85,18 @@ pub fun CountLineFeeds(bytes: Slice[U8]) -> I64 {
 	count
 }
 
+/// Returns the bit index of the `nth` (0-indexed) set bit in `mask`.
+@Inline
+fun NthSetBit32(maskIn: U32, nth: I64) -> I64 {
+	var mask = maskIn
+	var skip = nth
+	for skip > 0 {
+		mask = mask & mask - 1u32
+		skip -= 1
+	}
+	bits.TrailingZeros32(mask) as I64
+}
+
 /// Returns the byte offset of the `nth` (0-indexed) `\n` inside `bytes`, or `-1`.
 pub fun FindNthLineFeed(bytes: Slice[U8], target: I64) -> I64 {
 	if target < 0 {
@@ -96,20 +108,16 @@ pub fun FindNthLineFeed(bytes: Slice[U8], target: I64) -> I64 {
 	if n >= 16 {
 		let nl = simd.U8x16.Splat(10u8)
 		for i + 16 <= n {
-			var mask = simd.U8x16.LoadSlice(bytes, i).EqMask(nl)
-			if mask != 0u32 {
-				let c = bits.CountOnes32(mask) as I64
-				if seen + c > target {
-					var skip = target - seen
-					for skip > 0 {
-						let prev = mask - 1u32
-						mask = mask & prev
-						skip -= 1
-					}
-					return i + bits.TrailingZeros32(mask) as I64
-				}
-				seen += c
+			let mask = simd.U8x16.LoadSlice(bytes, i).EqMask(nl)
+			if mask == 0u32 {
+				i += 16
+				continue
 			}
+			let c = bits.CountOnes32(mask) as I64
+			if seen + c > target {
+				return i + NthSetBit32(mask, target - seen)
+			}
+			seen += c
 			i += 16
 		}
 	}

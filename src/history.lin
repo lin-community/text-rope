@@ -1,0 +1,115 @@
+//! Bounded `O(1)` ring-buffer undo / redo history for `TextRope`.
+
+/// Incremental undo/redo edit record.
+struct UndoEntry {
+	isInsert: Bool
+	pos: I64
+	len: I64
+	text: String
+	addStart: I64 = -1
+	lfCount: I64 = 0
+}
+
+def TextRope {
+	pub fun CanUndo(self) -> Bool {
+		self.undoCount > 0
+	}
+
+	pub fun CanRedo(self) -> Bool {
+		self.redoStack.Len() > 0
+	}
+
+	pub fun UndoLen(self) -> I64 {
+		self.undoCount
+	}
+
+	pub fun RedoLen(self) -> I64 {
+		self.redoStack.Len()
+	}
+
+	pub fun ClearHistory(var self) {
+		self.undoStack.Clear()
+		self.undoHead = 0
+		self.undoCount = 0
+		self.redoStack.Clear()
+	}
+
+	fun PushUndo(var self, entry: UndoEntry) {
+		if self.maxUndoSteps == 0 {
+			return
+		}
+		// O(1) circular ring buffer eviction once full.
+		if self.undoCount < self.maxUndoSteps {
+			let slot = (self.undoHead + self.undoCount) % self.maxUndoSteps
+			if slot == self.undoStack.Len() {
+				self.undoStack.Push(entry)
+			} else {
+				self.undoStack[slot] = entry
+			}
+			self.undoCount += 1
+		} else {
+			self.undoStack[self.undoHead] = entry
+			self.undoHead = (self.undoHead + 1) % self.maxUndoSteps
+		}
+	}
+
+	fun PopUndo(var self) -> ?UndoEntry {
+		if self.undoCount == 0 {
+			return .None
+		}
+		self.undoCount -= 1
+		let slot = (self.undoHead + self.undoCount) % self.maxUndoSteps
+		.Some(self.undoStack[slot])
+	}
+
+	@Inline
+	fun ReinsertEntry(var self, var entry: UndoEntry) -> Unit ! TextRopeError {
+		if entry.addStart >= 0 {
+			let total = self.ByteLen()
+			if entry.len > self.maxDocBytes || self.maxDocBytes - entry.len < total {
+				return .Err(NewError(.DocumentTooLarge, "text-rope: insert exceeds maxDocBytes"))
+			}
+			self.InsertPieceRaw(entry.pos, Piece{
+				isAdd: true
+				start: entry.addStart
+				len: entry.len
+				lfCount: entry.lfCount
+			})
+		} else {
+			let added = try self.InsertRaw(entry.pos, entry.text)
+			entry.addStart = added.start
+			entry.lfCount = added.lfCount
+		}
+		.Ok(.())
+	}
+
+	/// Reverts the most recent edit; returns `true` if an edit was undone.
+	pub fun Undo(var self) -> Bool ! TextRopeError {
+		var entry = match self.PopUndo() {
+			.Some(e) => e
+			.None => return .Ok(false)
+		}
+		if entry.isInsert {
+			self.DeleteRaw(entry.pos, entry.pos + entry.len)
+		} else {
+			try self.ReinsertEntry(var entry)
+		}
+		self.redoStack.Push(entry)
+		.Ok(true)
+	}
+
+	/// Reapplies the most recently undone edit; returns `true` if an edit was redone.
+	pub fun Redo(var self) -> Bool ! TextRopeError {
+		var entry = match self.redoStack.Pop() {
+			.Some(e) => e
+			.None => return .Ok(false)
+		}
+		if entry.isInsert {
+			try self.ReinsertEntry(var entry)
+		} else {
+			self.DeleteRaw(entry.pos, entry.pos + entry.len)
+		}
+		self.PushUndo(entry)
+		.Ok(true)
+	}
+}

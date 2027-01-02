@@ -1,0 +1,399 @@
+//! Editing operations (`Insert`, `Delete`) and fast in-place AVL piece-tree mutations.
+
+/// Splits leaf node `cur` at `inPiece` and inserts `newPiece` in the middle,
+/// returning the new balanced 3-node subtree root.
+@Inline
+fun SplitLeafInsert(
+	origBuf: List[U8],
+	addBuf: List[U8],
+	nodes: List[PieceNode],
+	freeList: List[I64],
+	cur: I64,
+	inPiece: I64,
+	newPiece: Piece,
+) -> I64 {
+	let p = nodes[cur].piece
+	let raw = PieceSliceRaw(origBuf, addBuf, p)
+	let leftLfs = if inPiece <= p.len - inPiece {
+		CountLineFeeds(raw[0..inPiece])
+	} else {
+		p.lfCount - CountLineFeeds(raw[inPiece..p.len])
+	}
+	let rightLfs = p.lfCount - leftLfs
+	let lp = Piece{
+		isAdd: p.isAdd
+		start: p.start
+		len: inPiece
+		lfCount: leftLfs
+	}
+	let rp = Piece{
+		isAdd: p.isAdd
+		start: p.start + inPiece
+		len: p.len - inPiece
+		lfCount: rightLfs
+	}
+	nodes[cur] = PieceNode{
+		piece: lp
+		left: NIL_NODE
+		right: NIL_NODE
+		height: 1
+		subtreeBytes: lp.len
+		subtreeLfs: lp.lfCount
+		subtreePieces: 1
+	}
+	let rIdx = AllocNode(nodes, freeList, rp)
+	let mIdx = AllocNode(nodes, freeList, newPiece)
+	nodes[mIdx] = PieceNode{
+		piece: newPiece
+		left: cur
+		right: rIdx
+		height: 2
+		subtreeBytes: lp.len + newPiece.len + rp.len
+		subtreeLfs: lp.lfCount + newPiece.lfCount + rp.lfCount
+		subtreePieces: 3
+	}
+	mIdx
+}
+
+/// Removes `cur` from the tree and returns its replacement subtree root.
+@Inline
+fun DeleteWholeNode(nodes: List[PieceNode], freeList: List[I64], cur: I64) -> I64 {
+	let n = nodes[cur]
+	var repl = NIL_NODE
+	if n.left == NIL_NODE {
+		repl = n.right
+	} else if n.right == NIL_NODE {
+		repl = n.left
+	} else {
+		let popped = PopMinNode(nodes, n.right)
+		repl = JoinWithMid(nodes, n.left, popped.left, popped.right)
+	}
+	freeList.Push(cur)
+	repl
+}
+
+/// Trims `delLen` bytes from the prefix of `nodes[cur].piece` in place.
+@Inline
+fun TrimPiecePrefix(origBuf: List[U8], addBuf: List[U8], nodes: List[PieceNode], cur: I64, delLen: I64) {
+	let p = nodes[cur].piece
+	let raw = PieceSliceRaw(origBuf, addBuf, p)
+	let cutLf = if delLen <= p.len - delLen {
+		CountLineFeeds(raw[0..delLen])
+	} else {
+		p.lfCount - CountLineFeeds(raw[delLen..p.len])
+	}
+	var cn = nodes[cur]
+	cn.piece = Piece{
+		isAdd: p.isAdd
+		start: p.start + delLen
+		len: p.len - delLen
+		lfCount: p.lfCount - cutLf
+	}
+	nodes[cur] = cn
+	PullNode(nodes, cur)
+}
+
+/// Trims `delLen` bytes from the suffix of `nodes[cur].piece` starting at `inPiece` in place.
+@Inline
+fun TrimPieceSuffix(origBuf: List[U8], addBuf: List[U8], nodes: List[PieceNode], cur: I64, inPiece: I64, delLen: I64) {
+	let p = nodes[cur].piece
+	let raw = PieceSliceRaw(origBuf, addBuf, p)
+	let cutLf = if delLen <= inPiece {
+		CountLineFeeds(raw[inPiece..p.len])
+	} else {
+		p.lfCount - CountLineFeeds(raw[0..inPiece])
+	}
+	var cn = nodes[cur]
+	cn.piece = Piece{
+		isAdd: p.isAdd
+		start: p.start
+		len: inPiece
+		lfCount: p.lfCount - cutLf
+	}
+	nodes[cur] = cn
+	PullNode(nodes, cur)
+}
+
+def TextRope {
+	fun InsertPieceRaw(var self, pos: I64, newPiece: Piece) {
+		let total = self.ByteLen()
+		if self.root == NIL_NODE {
+			self.root = AllocNode(self.nodes, self.freeList, newPiece)
+			return
+		}
+		if pos == total {
+			if CoalesceRightmost(self.nodes, self.root, newPiece) {
+				return
+			}
+			let mid = AllocNode(self.nodes, self.freeList, newPiece)
+			self.root = JoinWithMid(self.nodes, self.root, mid, NIL_NODE)
+			return
+		}
+		// Fast path: walk down to `pos`; if it lands on a boundary with an empty child slot
+		// (or right after a coalescable addBuf piece), insert directly without SplitTree/JoinTrees.
+		var path: Array[I64, 64] = Array.Zero()
+		var goRight: Array[U8, 64] = Array.Zero()
+		var depth: I64 = 0
+		let nodesSl = self.nodes.AsSlice()
+		var cur = self.root
+		var rem = pos
+		for cur != NIL_NODE && depth < 63 {
+			let n = nodesSl[cur]
+			let lb = if n.left == NIL_NODE {
+				0
+			} else {
+				nodesSl[n.left].subtreeBytes
+			}
+			if rem < lb {
+				path[depth] = cur
+				goRight[depth] = 0u8
+				depth += 1
+				cur = n.left
+			} else if rem == lb {
+				if n.left != NIL_NODE {
+					break
+				}
+				let mid = AllocNode(self.nodes, self.freeList, newPiece)
+				var cn = self.nodes[cur]
+				cn.left = mid
+				self.nodes[cur] = cn
+				let child = BalanceNode(self.nodes, cur)
+				self.root = RebalancePath(self.nodes, var path, var goRight, depth, child)
+				return
+			} else if rem == lb + n.piece.len {
+				if let .Some(merged) = TryCoalesce(n.piece, newPiece) {
+					var cn = nodesSl[cur]
+					cn.piece = merged
+					nodesSl[cur] = cn
+					_ = PullNodeSlice(nodesSl, cur)
+					PullPath(self.nodes, var path, depth)
+					return
+				}
+				if n.right != NIL_NODE {
+					break
+				}
+				let mid = AllocNode(self.nodes, self.freeList, newPiece)
+				var cn = self.nodes[cur]
+				cn.right = mid
+				self.nodes[cur] = cn
+				let child = BalanceNode(self.nodes, cur)
+				self.root = RebalancePath(self.nodes, var path, var goRight, depth, child)
+				return
+			} else if rem < lb + n.piece.len {
+				if n.left != NIL_NODE || n.right != NIL_NODE {
+					break
+				}
+				let mIdx = SplitLeafInsert(
+					self.origBuf,
+					self.addBuf,
+					self.nodes,
+					self.freeList,
+					cur,
+					rem - lb,
+					newPiece,
+				)
+				self.root = RebalancePath(self.nodes, var path, var goRight, depth, mIdx)
+				return
+			} else {
+				rem -= lb + n.piece.len
+				path[depth] = cur
+				goRight[depth] = 1u8
+				depth += 1
+				cur = n.right
+			}
+		}
+		let sp = SplitTree(self.origBuf, self.addBuf, self.nodes, self.freeList, self.root, pos)
+		if sp.left != NIL_NODE && CoalesceRightmost(self.nodes, sp.left, newPiece) {
+			self.root = JoinTrees(self.nodes, sp.left, sp.right)
+			return
+		}
+		let mid = AllocNode(self.nodes, self.freeList, newPiece)
+		self.root = JoinWithMid(self.nodes, sp.left, mid, sp.right)
+	}
+
+	fun InsertRaw(var self, pos: I64, text: String) -> Piece ! TextRopeError {
+		let bytes = text.Bytes()
+		let addLen = bytes.Len()
+		if addLen == 0 {
+			return .Ok(Piece{
+				isAdd: true
+				start: 0
+				len: 0
+				lfCount: 0
+			})
+		}
+		let total = self.ByteLen()
+		if addLen > self.maxDocBytes || self.maxDocBytes - addLen < total {
+			return .Err(NewError(.DocumentTooLarge, "text-rope: insert exceeds maxDocBytes"))
+		}
+		let addStart = self.addBuf.Len()
+		self.addBuf.AppendSlice(bytes)
+		let lf = CountLineFeeds(bytes)
+		let newPiece = Piece{
+			isAdd: true
+			start: addStart
+			len: addLen
+			lfCount: lf
+		}
+		self.InsertPieceRaw(pos, newPiece)
+		.Ok(newPiece)
+	}
+
+	fun DeleteRaw(var self, start: I64, end: I64) {
+		if start >= end || self.root == NIL_NODE {
+			return
+		}
+		let delLen = end - start
+		// Fast path: check if `[start, end)` removes an exact single node or trims one end of a single piece.
+		var path: Array[I64, 64] = Array.Zero()
+		var goRight: Array[U8, 64] = Array.Zero()
+		var depth: I64 = 0
+		let nodesSl = self.nodes.AsSlice()
+		var cur = self.root
+		var rem = start
+		for cur != NIL_NODE && depth < 63 {
+			let n = nodesSl[cur]
+			let lb = if n.left == NIL_NODE {
+				0
+			} else {
+				nodesSl[n.left].subtreeBytes
+			}
+			if rem < lb {
+				path[depth] = cur
+				goRight[depth] = 0u8
+				depth += 1
+				cur = n.left
+			} else if rem < lb + n.piece.len {
+				let inPiece = rem - lb
+				let p = n.piece
+				if inPiece + delLen > p.len {
+					break
+				}
+				if inPiece == 0 && delLen == p.len {
+					let repl = DeleteWholeNode(self.nodes, self.freeList, cur)
+					self.root = RebalancePath(self.nodes, var path, var goRight, depth, repl)
+					return
+				}
+				if inPiece == 0 {
+					TrimPiecePrefix(self.origBuf, self.addBuf, self.nodes, cur, delLen)
+					PullPath(self.nodes, var path, depth)
+					return
+				}
+				if inPiece + delLen == p.len {
+					TrimPieceSuffix(self.origBuf, self.addBuf, self.nodes, cur, inPiece, delLen)
+					PullPath(self.nodes, var path, depth)
+					return
+				}
+				break
+			} else {
+				rem -= lb + n.piece.len
+				path[depth] = cur
+				goRight[depth] = 1u8
+				depth += 1
+				cur = n.right
+			}
+		}
+		let sp1 = SplitTree(self.origBuf, self.addBuf, self.nodes, self.freeList, self.root, start)
+		let sp2 = SplitTree(self.origBuf, self.addBuf, self.nodes, self.freeList, sp1.right, delLen)
+		RecycleSubtree(self.nodes, self.freeList, sp2.left)
+		self.root = JoinTrees(self.nodes, sp1.left, sp2.right)
+	}
+
+	/// Inserts `text` at `byteOffset` (snapped to UTF-8 floor boundary).
+	/// Returns `.Err` for negative/out-of-range offsets or exceeding `maxDocBytes`.
+	pub fun Insert(var self, byteOffset: I64, text: String) -> Unit ! TextRopeError {
+		let total = self.ByteLen()
+		if byteOffset < 0 || byteOffset > total {
+			return .Err(NewError(.InvalidOffset, "text-rope: insert offset out of range"))
+		}
+		let bytes = text.Bytes()
+		if bytes.Len() == 0 {
+			return .Ok(.())
+		}
+		if bytes.Len() > self.maxDocBytes || self.maxDocBytes - bytes.Len() < total {
+			return .Err(NewError(.DocumentTooLarge, "text-rope: insert exceeds maxDocBytes"))
+		}
+		let pos = self.SnapFloorBoundary(byteOffset)
+		let added = try self.InsertRaw(pos, text)
+		self.redoStack.Clear()
+		self.PushUndo(UndoEntry{
+			isInsert: true
+			pos: pos
+			len: added.len
+			text: text
+			addStart: added.start
+			lfCount: added.lfCount
+		})
+		.Ok(.())
+	}
+
+	fun TrySliceExactCharRange(self, startByte: I64, endByte: I64, total: I64) -> ?String {
+		let want = endByte - startByte
+		let nodesSl = self.nodes.AsSlice()
+		var cur = self.root
+		var rem = startByte
+		for cur != NIL_NODE {
+			let n = nodesSl[cur]
+			let lb = if n.left == NIL_NODE {
+				0
+			} else {
+				nodesSl[n.left].subtreeBytes
+			}
+			if rem < lb {
+				cur = n.left
+			} else if rem < lb + n.piece.len {
+				let inPiece = rem - lb
+				if inPiece + want > n.piece.len {
+					return .None
+				}
+				let raw = BufSlice(self, n.piece)
+				let startOk = startByte == 0 || !IsUtf8Cont(raw[inPiece])
+				let endOk = endByte == total || (inPiece + want < n.piece.len && !IsUtf8Cont(raw[inPiece + want]))
+				if startOk && endOk {
+					return .Some(String.FromBytes(raw[inPiece..inPiece + want]))
+				}
+				return .None
+			} else {
+				rem -= lb + n.piece.len
+				cur = n.right
+			}
+		}
+		.None
+	}
+
+	/// Deletes `[startByte, endByte)` (snapped to UTF-8 boundaries so multi-byte
+	/// characters are never split). Rejects negative, flipped, or out-of-bounds ranges.
+	pub fun Delete(var self, startByte: I64, endByte: I64) -> Unit ! TextRopeError {
+		let total = self.ByteLen()
+		if startByte < 0 || endByte < 0 || endByte < startByte || endByte > total {
+			return .Err(NewError(.InvalidRange, "text-rope: invalid delete byte range"))
+		}
+		if startByte == endByte {
+			return .Ok(.())
+		}
+		var s = startByte
+		var e = endByte
+		var deleted = ""
+		if let .Some(fastText) = self.TrySliceExactCharRange(startByte, endByte, total) {
+			deleted = fastText
+		} else {
+			s = self.SnapFloorBoundary(startByte)
+			e = self.SnapCeilBoundary(endByte)
+			if s >= e {
+				return .Ok(.())
+			}
+			deleted = try self.SliceBytes(s, e)
+		}
+		self.DeleteRaw(s, e)
+		self.redoStack.Clear()
+		self.PushUndo(UndoEntry{
+			isInsert: false
+			pos: s
+			len: e - s
+			text: deleted
+			addStart: -1
+			lfCount: 0
+		})
+		.Ok(.())
+	}
+}
